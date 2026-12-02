@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>יוצר פלייליסטים</title>
+<style>
+  :root { color-scheme: dark; }
+  body { font-family: system-ui, sans-serif; background:#121212; color:#eee; max-width:640px; margin:0 auto; padding:16px; line-height:1.5; }
+  h1 { font-size:1.4rem; }
+  section { background:#1e1e1e; border-radius:12px; padding:14px; margin:12px 0; }
+  label { display:block; font-size:.85rem; color:#aaa; margin:8px 0 4px; }
+  input, textarea { width:100%; box-sizing:border-box; background:#2a2a2a; color:#eee; border:1px solid #444; border-radius:8px; padding:10px; font-size:1rem; }
+  textarea { min-height:220px; direction:ltr; text-align:left; }
+  button { background:#1db954; color:#000; border:0; border-radius:999px; padding:10px 18px; font-size:1rem; font-weight:700; margin-top:10px; cursor:pointer; }
+  button.secondary { background:#333; color:#eee; }
+  button:disabled { opacity:.5; }
+  code { background:#2a2a2a; padding:2px 6px; border-radius:6px; direction:ltr; unicode-bidi:embed; user-select:all; }
+  .row { display:flex; gap:8px; align-items:center; padding:6px 0; border-bottom:1px solid #2a2a2a; }
+  .row .t { flex:1; direction:ltr; text-align:left; }
+  .row small { color:#999; display:block; }
+  .miss { color:#ff7b7b; }
+  #status { margin-top:10px; color:#9be29b; }
+  a { color:#1db954; }
+</style>
+</head>
+<body>
+<h1>🎵 יוצר פלייליסטים</h1>
+
+<section id="setup">
+  <label>Client ID מ-Spotify Developer Dashboard</label>
+  <input id="clientId" placeholder="הדבק כאן" dir="ltr">
+  <label>Redirect URI (להוסיף בדיוק כך באפליקציה ב-Dashboard)</label>
+  <div><code id="redir"></code></div>
+  <button id="login">התחברות לספוטיפיי</button>
+  <span id="who"></span>
+</section>
+
+<section id="main" hidden>
+  <label>רשימת שירים (שורה לשיר, למשל "Lake Street Dive - Hypotheticals". אפשר להדביק את הרשימה בדיוק כפי שקיבלת)</label>
+  <textarea id="list" placeholder="Lake Street Dive - Hypotheticals&#10;DAY6 - Congratulations"></textarea>
+  <label>שם הפלייליסט</label>
+  <input id="plName" value="גילויים 2027">
+  <button id="search">1. חפש את השירים</button>
+  <div id="results"></div>
+  <button id="create" hidden>2. צור פלייליסט</button>
+  <div id="status"></div>
+</section>
+
+<script>
+const SCOPES = 'playlist-modify-private playlist-modify-public';
+const REDIRECT = location.origin + location.pathname;
+const $ = id => document.getElementById(id);
+const store = {
+  get: k => { try { return localStorage.getItem(k); } catch { return null; } },
+  set: (k, v) => { try { localStorage.setItem(k, v); } catch {} },
+  del: k => { try { localStorage.removeItem(k); } catch {} },
+};
+
+$('redir').textContent = REDIRECT;
+$('clientId').value = store.get('sp_client_id') || '';
+
+// ---------- PKCE auth ----------
+function rand(len = 64) {
+  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~';
+  return Array.from(crypto.getRandomValues(new Uint8Array(len)), x => chars[x % chars.length]).join('');
+}
+async function challenge(verifier) {
+  const d = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier));
+  return btoa(String.fromCharCode(...new Uint8Array(d))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+$('login').onclick = async () => {
+  const cid = $('clientId').value.trim();
+  if (!cid) return alert('חסר Client ID');
+  store.set('sp_client_id', cid);
+  const verifier = rand();
+  store.set('sp_verifier', verifier);
+  const p = new URLSearchParams({
+    response_type: 'code', client_id: cid, scope: SCOPES, redirect_uri: REDIRECT,
+    code_challenge_method: 'S256', code_challenge: await challenge(verifier),
+  });
+  location.href = 'https://accounts.spotify.com/authorize?' + p;
+};
+async function tokenRequest(params) {
+  const r = await fetch('https://accounts.spotify.com/api/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ client_id: store.get('sp_client_id'), ...params }),
+  });
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error_description || j.error);
+  store.set('sp_access', j.access_token);
+  if (j.refresh_token) store.set('sp_refresh', j.refresh_token);
+  store.set('sp_exp', String(Date.now() + (j.expires_in - 60) * 1000));
+}
+async function handleRedirect() {
+  const q = new URLSearchParams(location.search);
+  if (q.get('error')) { alert('ספוטיפיי החזיר שגיאה: ' + q.get('error')); history.replaceState({}, '', REDIRECT); return; }
+  const code = q.get('code');
+  if (!code) return;
+  try {
+    await tokenRequest({ grant_type: 'authorization_code', code, redirect_uri: REDIRECT, code_verifier: store.get('sp_verifier') });
+  } catch (e) { alert('כשל בהתחברות: ' + e.message); }
+  history.replaceState({}, '', REDIRECT);
+}
+async function token() {
+  if (Date.now() > Number(store.get('sp_exp') || 0)) {
+    const rt = store.get('sp_refresh');
+    if (!rt) throw new Error('צריך להתחבר מחדש');
+    await tokenRequest({ grant_type: 'refresh_token', refresh_token: rt });
+  }
+  return store.get('sp_access');
+}
+
+// ---------- API ----------
+async function api(path, opts = {}, retry = 0) {
+  const r = await fetch('https://api.spotify.com/v1' + path, {
+    ...opts,
+    headers: { Authorization: 'Bearer ' + await token(), 'Content-Type': 'application/json' },
+  });
+  if (r.status === 429 && retry < 3) {
+    await new Promise(res => setTimeout(res, (Number(r.headers.get('Retry-After')) || 2) * 1000));
+    return api(path, opts, retry + 1);
+  }
+  const text = await r.text();
+  const body = text ? JSON.parse(text) : {};
+  if (!r.ok) throw new Error(`${r.status}: ${body.error?.message || text}`);
+  return body;
+}
+
+// ---------- UI ----------
+let found = [];
+const esc = s => s.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+function parseLines(text) {
+  return text.split('\n')
+    .map(l => l.replace(/^\s*[\d]+[.)]\s*/, '').replace(/[*_`#>]/g, '').trim())
+    .filter(l => /[A-Za-z]/.test(l))         // מדלג על כותרות בעברית
+    .map(l => l.replace(/\(.*?מ-.*?\)/g, ''))  // הערות בסוגריים בעברית
+    .map(l => l.replace(/[–—:]/g, ' ').replace(/\s+-\s+/g, ' ').trim());
+}
+
+async function init() {
+  await handleRedirect();
+  if (store.get('sp_access')) {
+    $('main').hidden = false;
+    $('login').textContent = 'התחבר מחדש';
+    $('who').textContent = ' ✓ מחובר';
+  }
+}
+
+$('search').onclick = async () => {
+  const lines = parseLines($('list').value);
+  if (!lines.length) return alert('הרשימה ריקה');
+  $('search').disabled = true; $('create').hidden = true; found = [];
+  $('results').innerHTML = '';
+  try {
+    for (let i = 0; i < lines.length; i++) {
+      $('status').textContent = `מחפש ${i + 1}/${lines.length}...`;
+      const d = await api(`/search?type=track&limit=1&q=${encodeURIComponent(lines[i])}`);
+      const t = d.tracks?.items?.[0];
+      found.push({ query: lines[i], track: t || null, on: !!t });
+    }
+    render();
+    $('status').textContent = '';
+  } catch (e) { $('status').textContent = '❌ ' + e.message; }
+  $('search').disabled = false;
+};
+
+function render() {
+  $('results').innerHTML = found.map((f, i) => f.track
+    ? `<div class="row"><input type="checkbox" data-i="${i}" ${f.on ? 'checked' : ''} style="width:auto">
+         <div class="t">${esc(f.track.name)}<small>${esc(f.track.artists.map(a => a.name).join(', '))} · חיפוש: ${esc(f.query)}</small></div></div>`
+    : `<div class="row miss"><div class="t">לא נמצא: ${esc(f.query)}</div></div>`).join('');
+  document.querySelectorAll('#results input[type=checkbox]').forEach(cb =>
+    cb.onchange = () => { found[cb.dataset.i].on = cb.checked; });
+  $('create').hidden = !found.some(f => f.track);
+}
+
+$('create').onclick = async () => {
+  const uris = found.filter(f => f.track && f.on).map(f => f.track.uri);
+  if (!uris.length) return alert('לא נבחרו שירים');
+  $('create').disabled = true;
+  try {
+    $('status').textContent = 'יוצר פלייליסט...';
+    const pl = await api('/me/playlists', {
+      method: 'POST',
+      body: JSON.stringify({ name: $('plName').value || 'גילויים', public: false, description: 'נוצר ע"י Claude' }),
+    });
+    for (let i = 0; i < uris.length; i += 100) {
+      await api(`/playlists/${pl.id}/items`, { method: 'POST', body: JSON.stringify({ uris: uris.slice(i, i + 100) }) });
+    }
+    $('status').innerHTML = `✅ נוצר עם ${uris.length} שירים. <a href="${pl.external_urls?.spotify || '#'}" target="_blank" rel="noopener">פתח בספוטיפיי</a>`;
+  } catch (e) { $('status').textContent = '❌ ' + e.message; }
+  $('create').disabled = false;
+};
+
+init();
+</script>
+</body>
+</html>
